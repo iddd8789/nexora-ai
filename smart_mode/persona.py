@@ -129,10 +129,16 @@ def build_contents(messages, lang: str = "ar"):
         text = (text or "").strip()
         if not text:
             continue
-        contents.append({
-            "role": "model" if role == "model" else "user",
-            "parts": [{"text": text[:4000]}],
-        })
+        role = "model" if role == "model" else "user"
+        if contents and contents[-1]["role"] == role:
+            # Gemini rejects two turns with the same role in a row, and in
+            # suggestion mode nobody records a reply in between.
+            joined = contents[-1]["parts"][0]["text"] + "\n" + text
+            contents[-1]["parts"][0]["text"] = joined[:4000]
+            continue
+        contents.append({"role": role, "parts": [{"text": text[:4000]}]})
+    while contents and contents[0]["role"] != "user":
+        contents.pop(0)
     if not contents or contents[-1]["role"] != "user":
         contents.append({"role": "user", "parts": [{"text": "…"}]})
     return contents
