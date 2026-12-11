@@ -179,7 +179,7 @@ def gemini_generate(contents):
         "%s/models/%s:generateContent" % (GEMINI, MODEL),
         headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
         json=payload,
-        timeout=180,
+        timeout=90,
     )
     if r.status_code != 200:
         log.warning("gemini %s: %s", r.status_code, r.text[:500])
@@ -199,6 +199,124 @@ def gemini_generate(contents):
             return None, "معلش، مش قادر أرد على الطلب ده. جرّب تصيغه بشكل تاني."
         return None, "معلش، مردّيتش. جرّب تاني."
     return text or "…", None
+
+
+class LiveReply:
+    """Sends the first chunk as a message, then edits it as more text streams in."""
+
+    EDIT_EVERY = 1.2  # seconds between edits
+    TYPING_EVERY = 4.0
+
+    def __init__(self, chat_id, reply_to=None):
+        self.chat_id = chat_id
+        self.reply_to = reply_to
+        self.message_id = None
+        self.sent = ""
+        self.last_edit = 0.0
+        self.last_typing = time.time()
+
+    def _keep_typing(self):
+        if time.time() - self.last_typing > self.TYPING_EVERY:
+            typing(self.chat_id)
+            self.last_typing = time.time()
+
+    def update(self, text, force=False):
+        text = (text or "").strip()
+        if not text:
+            return
+        self._keep_typing()
+        if not force and time.time() - self.last_edit < self.EDIT_EVERY:
+            return
+        chunk = text[:TG_MAX]
+        if chunk == self.sent:
+            return
+        if self.message_id is None:
+            res = tg(
+                "sendMessage",
+                chat_id=self.chat_id,
+                text=chunk,
+                disable_web_page_preview=True,
+                reply_to_message_id=self.reply_to,
+                allow_sending_without_reply=True,
+            )
+            self.message_id = (res.get("result") or {}).get("message_id")
+        else:
+            tg(
+                "editMessageText",
+                chat_id=self.chat_id,
+                message_id=self.message_id,
+                text=chunk,
+                disable_web_page_preview=True,
+            )
+        self.sent = chunk
+        self.last_edit = time.time()
+
+    def finish(self, text):
+        text = (text or "").strip() or "…"
+        if self.message_id is None:
+            send_message(self.chat_id, text, reply_to=self.reply_to)
+            return
+        first = text[:TG_MAX]
+        if first != self.sent:
+            tg(
+                "editMessageText",
+                chat_id=self.chat_id,
+                message_id=self.message_id,
+                text=first,
+                disable_web_page_preview=True,
+            )
+        for i in range(TG_MAX, len(text), TG_MAX):
+            tg("sendMessage", chat_id=self.chat_id, text=text[i:i + TG_MAX], disable_web_page_preview=True)
+
+
+def gemini_stream(contents, on_text):
+    """Stream tokens from Gemini; calls on_text(accumulated) as text arrives."""
+    payload = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": contents,
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048},
+    }
+    try:
+        r = requests.post(
+            "%s/models/%s:streamGenerateContent?alt=sse" % (GEMINI, MODEL),
+            headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+            json=payload,
+            stream=True,
+            timeout=(10, 90),
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("gemini stream connect failed: %s", exc)
+        return "", "connect"
+    if r.status_code != 200:
+        log.warning("gemini stream %s: %s", r.status_code, r.text[:400])
+        return "", "status %s" % r.status_code
+    acc = ""
+    try:
+        for raw in r.iter_lines(decode_unicode=True):
+            if not raw:
+                continue
+            line = raw.strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                obj = json.loads(data)
+            except ValueError:
+                continue
+            for cand in obj.get("candidates") or []:
+                for part in (cand.get("content") or {}).get("parts") or []:
+                    piece = part.get("text")
+                    if piece:
+                        acc += piece
+                        on_text(acc)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("gemini stream read failed: %s", exc)
+        return acc, "read"
+    finally:
+        r.close()
+    return acc.strip(), None
 
 
 def build_parts(text, media):
@@ -226,10 +344,18 @@ def answer(chat_id, text, media, style, reply_to=None):
         contents.append({"role": "user", "parts": [{"text": STYLE_PROMPTS["concise"]}]})
 
     typing(chat_id)
-    reply, err = gemini_generate(contents)
-    if err:
-        send_message(chat_id, err, reply_to=reply_to)
-        return
+    live = LiveReply(chat_id, reply_to)
+    reply, err = gemini_stream(contents, live.update)
+    if not reply:
+        # streaming failed or came back empty: fall back to a single request
+        reply, err2 = gemini_generate(contents)
+        if err2:
+            if live.message_id:
+                live.finish("معلش، حصل خطأ وأنا بكتب الرد. جرّب تاني.")
+            else:
+                send_message(chat_id, err2, reply_to=reply_to)
+            return
+    live.finish(reply)
 
     # keep history without the style nudge and with light media placeholders
     hist = st["history"]
@@ -237,7 +363,6 @@ def answer(chat_id, text, media, style, reply_to=None):
     hist.append({"role": "model", "parts": [{"text": reply}]})
     if len(hist) > MAX_HISTORY_TURNS * 2:
         del hist[: len(hist) - MAX_HISTORY_TURNS * 2]
-    send_message(chat_id, reply, reply_to=reply_to)
 
 
 # --------------------------------------------------------------- bot handlers
@@ -288,6 +413,7 @@ def handle_message(msg):
         return
     st = state_for(chat_id)
     reply_to = msg.get("message_id")
+    typing(chat_id)  # show activity immediately, before any file download
 
     text = msg.get("text") or msg.get("caption") or ""
     if text.startswith("/"):
