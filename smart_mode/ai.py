@@ -73,6 +73,38 @@ def _post(url, headers, payload, timeout):
     return requests.post(url, headers=headers, json=payload, timeout=timeout)
 
 
+def _without(payload, key):
+    """A copy of ``payload`` with ``key`` dropped, or None when it was not there."""
+    if key == "tools":
+        if "tools" not in payload:
+            return None
+        clone = dict(payload)
+        clone.pop("tools", None)
+        return clone
+    generation = payload.get("generationConfig") or {}
+    if key not in generation:
+        return None
+    clone = dict(payload)
+    clone["generationConfig"] = {k: v for k, v in generation.items() if k != key}
+    return clone
+
+
+def _shapes(payload):
+    """Request bodies from richest to leanest.
+
+    A model or a key that rejects an optional setting must never cost the owner
+    his reply, so each leaner shape is tried only after the richer one fails.
+    """
+    shapes = [("full", payload)]
+    without_tools = _without(payload, "tools")
+    if without_tools is not None:
+        shapes.append(("no tools", without_tools))
+    leanest = _without(without_tools or payload, "thinkingConfig")
+    if leanest is not None:
+        shapes.append(("no tools, no thinking", leanest))
+    return shapes
+
+
 def generate(
     cfg: dict,
     event,
@@ -103,7 +135,7 @@ def generate(
         "generationConfig": {
             "temperature": 0.6,
             "maxOutputTokens": 512,
-            "thinkingConfig": {"thinkingBudget": 0},
+            "thinkingConfig": {"thinkingLevel": "minimal"},
         },
     }
     if tools:
@@ -112,21 +144,24 @@ def generate(
 
     url = "%s/models/%s:generateContent" % (GEMINI, model)
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    body = payload
     try:
-        response = _post(url, headers, payload, timeout)
-        if response.status_code in (400, 403) and tools:
-            # A tool the key cannot use must not cost the owner his reply.
-            log.warning("gemini rejected tools (%s); retrying without them", response.status_code)
+        response = None
+        for name, body in _shapes(payload):
+            response = _post(url, headers, body, timeout)
+            if response.status_code not in (400, 403):
+                break
+            log.warning("gemini %s (%s shape); retrying leaner", response.status_code, name)
             meta["fallback"] = True
-            meta["tools"] = []
-            payload.pop("tools", None)
-            response = _post(url, headers, payload, timeout)
     except Exception as exc:  # noqa: BLE001
         log.warning("gemini connect failed: %s", exc)
         return None, "connect", meta
-    if response.status_code != 200:
-        log.warning("gemini %s: %s", response.status_code, response.text[:300])
-        return None, "status_%s" % response.status_code, meta
+    if response is None or response.status_code != 200:
+        status = getattr(response, "status_code", "unknown")
+        log.warning("gemini %s: %s", status, getattr(response, "text", "")[:300])
+        return None, "status_%s" % status, meta
+    if "tools" not in body:
+        meta["tools"] = []
     try:
         data = response.json()
         parts = data["candidates"][0]["content"]["parts"]
