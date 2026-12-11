@@ -292,10 +292,13 @@ def gemini_stream(contents, on_text):
         return "", "status %s" % r.status_code
     acc = ""
     try:
-        for raw in r.iter_lines(decode_unicode=True):
+        for raw in r.iter_lines(decode_unicode=False):
             if not raw:
                 continue
-            line = raw.strip()
+            if isinstance(raw, bytes):
+                line = raw.decode("utf-8", "replace").strip()
+            else:
+                line = str(raw).strip()
             if not line.startswith("data:"):
                 continue
             data = line[5:].strip()
