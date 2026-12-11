@@ -128,7 +128,13 @@ def state_for(chat_id):
 # ---------------------------------------------------------------- Telegram API
 def tg(method, **params):
     try:
-        r = requests.post("%s/%s" % (TG, method), json=params, timeout=90)
+        body = json.dumps(params, ensure_ascii=False).encode("utf-8")
+        r = requests.post(
+            "%s/%s" % (TG, method),
+            data=body,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            timeout=90,
+        )
         data = r.json()
         if not data.get("ok"):
             log.warning("telegram %s failed: %s", method, str(data)[:300])
