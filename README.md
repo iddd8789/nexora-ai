@@ -19,6 +19,15 @@ Single-file Telegram bot powered by Gemini (`gemini-3.5-flash-lite`).
 | `MAX_HISTORY_TURNS` | optional, default 12 |
 | `PORT` | set by the host; serves `/` health text for keep-alive pings |
 
+## Smart Mode (Business bot)
+The bot can also work as a Telegram **Business** bot (Secretary Mode): it reads the
+incoming messages of a connected account, drafts a reply with Gemini, and either
+sends it after the owner approves it or sends it automatically, depending on the
+owner's settings. Nothing about the owner's account is stored - no session, no
+password, no `api_id`: the owner connects the bot from Telegram itself.
+
+Full design, commands and setup steps: [SMART_MODE.md](SMART_MODE.md).
+
 ## Run locally
 ```
 pip install -r requirements.txt

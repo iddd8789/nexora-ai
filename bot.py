@@ -15,6 +15,12 @@ Env vars
 - GEMINI_MODEL     model id (default: gemini-3.5-flash-lite)
 - MAX_HISTORY_TURNS  how many turns to keep per chat (default 12)
 - PORT             port for the health endpoint (Render sets it)
+- SMART_ENABLED    "1" (default) to run Smart Mode; "0" to switch it off
+- SMART_CONFIG_PATH where the Smart Mode settings JSON lives (default /tmp)
+- SMART_GIST_ID / SMART_GITHUB_TOKEN  optional durable storage for the settings
+
+Smart Mode (business replies on a connected Telegram Business account) lives in
+the smart_mode package and is wired in below.
 """
 
 import base64
@@ -36,12 +42,18 @@ MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
 MAX_HISTORY_TURNS = int(os.environ.get("MAX_HISTORY_TURNS") or "12")
 PORT = int(os.environ.get("PORT") or "10000")
 
-TG = "https://api.telegram.org/bot%s" % BOT_TOKEN
+TG_BASE = (os.environ.get("TG_API_BASE") or "https://api.telegram.org").rstrip("/")
+TG = "%s/bot%s" % (TG_BASE, BOT_TOKEN)
 GEMINI = "https://generativelanguage.googleapis.com/v1beta"
 TG_MAX = 4000  # Telegram message limit is 4096; leave room
 
 COMMANDS = [
     ("start", "تشغيل البوت"),
+    ("smart", "Smart Mode — الرد الآلي على حسابك"),
+    ("mode", "رد تلقائي أو اقتراحات"),
+    ("rules", "الردود المخصصة"),
+    ("status", "حالة Smart Mode"),
+    ("setup", "طريقة توصيل حسابك"),
     ("help", "عرض المساعدة"),
     ("clear", "مسح المحادثة"),
     ("about", "معلومات عن البوت"),
@@ -71,7 +83,14 @@ HELP_TEXT = (
     "/help عرض المساعدة\n"
     "/clear مسح المحادثة\n"
     "/about معلومات عن البوت\n"
-    "/settings إعدادات البوت (أسلوب الرد: مختصر أو مفصل)"
+    "/settings إعدادات البوت (أسلوب الرد: مختصر أو مفصل)\n\n"
+    "Smart Mode (الرد على حسابك):\n"
+    "/setup توصيل حسابك\n"
+    "/smart الإعدادات\n"
+    "/mode رد تلقائي أو اقتراحات\n"
+    "/rules الردود المخصصة\n"
+    "/search البحث في جوجل (مدفوع)\n"
+    "/links قراءة اللينكات"
 )
 
 ABOUT_TEXT = (
@@ -141,7 +160,7 @@ def tg(method, **params):
         return data
     except Exception as exc:  # noqa: BLE001
         log.warning("telegram %s error: %s", method, exc)
-        return {"ok": False}
+        return {"ok": False, "description": str(exc)}
 
 
 def send_message(chat_id, text, reply_markup=None, reply_to=None):
@@ -166,7 +185,7 @@ def get_file_bytes(file_id):
     path = (info.get("result") or {}).get("file_path")
     if not path:
         return None
-    url = "https://api.telegram.org/file/bot%s/%s" % (BOT_TOKEN, path)
+    url = "%s/file/bot%s/%s" % (TG_BASE, BOT_TOKEN, path)
     r = requests.get(url, timeout=120)
     if r.status_code != 200:
         log.warning("file download failed %s", r.status_code)
@@ -494,6 +513,28 @@ def handle_callback(cb):
     )
 
 
+# ---------------------------------------------------------------- Smart Mode
+SMART = None
+
+
+def start_smart_mode():
+    """Start the Business-bot layer; a failure here must never stop the bot."""
+    global SMART
+    if (os.environ.get("SMART_ENABLED") or "1").strip() in ("0", "false", "no"):
+        log.info("smart mode disabled by env")
+        return None
+    try:
+        from smart_mode import SmartRuntime
+
+        SMART = SmartRuntime(api=tg, config_path=os.environ.get("SMART_CONFIG_PATH"))
+        SMART.start()
+        log.info("smart mode ready (%s)", SMART.health())
+    except Exception as exc:  # noqa: BLE001
+        SMART = None
+        log.exception("smart mode failed to start: %s", exc)
+    return SMART
+
+
 def register_commands():
     if not BOT_TOKEN:
         return
@@ -507,7 +548,20 @@ def poll_forever():
         try:
             r = requests.get(
                 "%s/getUpdates" % TG,
-                params={"offset": offset, "timeout": 50, "allowed_updates": json.dumps(["message", "callback_query"])},
+                params={
+                    "offset": offset,
+                    "timeout": 50,
+                    "allowed_updates": json.dumps(
+                        [
+                            "message",
+                            "callback_query",
+                            "business_connection",
+                            "business_message",
+                            "edited_business_message",
+                            "deleted_business_messages",
+                        ]
+                    ),
+                },
                 timeout=70,
             )
             data = r.json()
@@ -518,6 +572,12 @@ def poll_forever():
             for upd in data.get("result", []):
                 offset = upd["update_id"] + 1
                 try:
+                    if SMART is not None:
+                        try:
+                            if SMART.handle_update(upd):
+                                continue
+                        except Exception as exc:  # noqa: BLE001
+                            log.exception("smart update failed: %s", exc)
                     if "message" in upd:
                         handle_message(upd["message"])
                     elif "callback_query" in upd:
@@ -532,7 +592,13 @@ def poll_forever():
 # ------------------------------------------------------------- health endpoint
 class Health(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
-        body = b"NEXORA AI is running"
+        extra = ""
+        if SMART is not None:
+            try:
+                extra = "\n" + SMART.health()
+            except Exception:  # noqa: BLE001
+                extra = "\nsmart: error"
+        body = ("NEXORA AI is running" + extra).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -551,6 +617,7 @@ def main():
         log.error("GEMINI_API_KEY is missing")
         raise SystemExit(1)
     register_commands()
+    start_smart_mode()
     threading.Thread(target=poll_forever, daemon=True).start()
     log.info("health endpoint on :%s", PORT)
     ThreadingHTTPServer(("0.0.0.0", PORT), Health).serve_forever()

@@ -12,3 +12,15 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      # Smart Mode (Business bot). Nothing here is a login: the owner connects
+      # the bot from Telegram itself, and no session string is ever stored.
+      - key: SMART_ENABLED
+        value: "1"
+      - key: SMART_CONFIG_PATH
+        value: /tmp/smart_mode_config.json
+      # Optional durable settings store (survives redeploys). Leave empty to
+      # keep settings in the ephemeral file only.
+      - key: SMART_GIST_ID
+        sync: false
+      - key: SMART_GITHUB_TOKEN
+        sync: false
