@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""NEXORA AI - Telegram bot powered by Gemini.
+
+Features
+- Chat with conversation context (per chat, bounded history).
+- Voice messages -> Gemini (speech understanding) -> text answer.
+- PDF documents -> Gemini reads/analyses them.
+- Images -> Gemini vision.
+- /clear resets the conversation, /settings picks reply style (concise / detailed).
+
+Env vars
+- BOT_TOKEN        Telegram bot token from BotFather (required)
+- GEMINI_API_KEY   Google AI Studio API key (required)
+- GEMINI_MODEL     model id (default: gemini-3.5-flash-lite)
+- MAX_HISTORY_TURNS  how many turns to keep per chat (default 12)
+- PORT             port for the health endpoint (Render sets it)
+"""
+
+import base64
+import json
+import logging
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import requests
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("nexora")
+
+BOT_TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+GEMINI_API_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
+MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
+MAX_HISTORY_TURNS = int(os.environ.get("MAX_HISTORY_TURNS") or "12")
+PORT = int(os.environ.get("PORT") or "10000")
+
+TG = "https://api.telegram.org/bot%s" % BOT_TOKEN
+GEMINI = "https://generativelanguage.googleapis.com/v1beta"
+TG_MAX = 4000  # Telegram message limit is 4096; leave room
+
+COMMANDS = [
+    ("start", "تشغيل البوت"),
+    ("help", "عرض المساعدة"),
+    ("clear", "مسح المحادثة"),
+    ("about", "معلومات عن البوت"),
+    ("settings", "إعدادات البوت"),
+]
+
+WELCOME = (
+    "أهلاً بيك في NEXORA AI ⚡\n"
+    "مساعد ذكي بيشتغل على Gemini.\n\n"
+    "ابعتلي أي سؤال، أو صوت، أو صورة، أو ملف PDF وأنا أرد عليك.\n\n"
+    "الأوامر:\n"
+    "/help المساعدة\n"
+    "/clear مسح المحادثة\n"
+    "/settings إعدادات الرد\n"
+    "/about معلومات عن البوت"
+)
+
+HELP_TEXT = (
+    "إزاي تستخدمني:\n"
+    "• اكتب أي سؤال وأنا أرد عليك.\n"
+    "• ابعت رسالة صوتية وأنا أسمعها وأرد.\n"
+    "• ابعت صورة وأنا أقولك فيها إيه.\n"
+    "• ابعت ملف PDF وأنا أقراه وألخصه.\n"
+    "• أنا فاكر سياق المحادثة لحد ما تمسحها بـ /clear.\n\n"
+    "الأوامر:\n"
+    "/start تشغيل البوت\n"
+    "/help عرض المساعدة\n"
+    "/clear مسح المحادثة\n"
+    "/about معلومات عن البوت\n"
+    "/settings إعدادات البوت (أسلوب الرد: مختصر أو مفصل)"
+)
+
+ABOUT_TEXT = (
+    "⚡ NEXORA AI\n"
+    "Your Smart AI Assistant\n\n"
+    "مساعد ذكي على تليجرام، مدعوم بموديل Gemini من جوجل.\n"
+    "بيفهم النص والصوت والصور وملفات PDF، وبيقدر يفتكر سياق المحادثة.\n\n"
+    "استخدم /settings عشان تختار أسلوب الرد، و /clear عشان تبدأ من جديد."
+)
+
+SYSTEM_PROMPT = (
+    "أنت NEXORA AI، مساعد ذكي ودود بيتكلم مع المستخدم على تليجرام. "
+    "ردّ بنفس لغة المستخدم (عربي أو إنجليزي) وبأسلوب طبيعي ومباشر. "
+    "لو المستخدم بعتلك صوت أو صورة أو ملف PDF، افهم محتواه ورد على اللي بيسأل عنه. "
+    "ماتخترعش معلومات، ولو مش متأكد قول إنك مش متأكد. "
+    "استخدم تنسيق بسيط ينفع على تليجرام (من غير جداول أو ماركداون معقد)."
+)
+
+STYLE_PROMPTS = {
+    "concise": "أسلوب الرد: مختصر. خليك مركز، إجابة قصيرة ومفيدة في أقصر عدد جمل ممكن.",
+    "detailed": "أسلوب الرد: مفصل. اشرح بالتفصيل، مع أمثلة وخطوات لو الموضوع محتاج.",
+}
+
+STYLE_LABELS = {"concise": "مختصر", "detailed": "مفصل"}
+
+# per-chat state: {"history": [contents...], "style": "concise"}
+STATE = {}
+STATE_LOCK = threading.Lock()
+
+
+def state_for(chat_id):
+    with STATE_LOCK:
+        st = STATE.get(chat_id)
+        if st is None:
+            st = {"history": [], "style": "concise"}
+            STATE[chat_id] = st
+        return st
+
+
+# ---------------------------------------------------------------- Telegram API
+def tg(method, **params):
+    try:
+        r = requests.post("%s/%s" % (TG, method), json=params, timeout=90)
+        data = r.json()
+        if not data.get("ok"):
+            log.warning("telegram %s failed: %s", method, str(data)[:300])
+        return data
+    except Exception as exc:  # noqa: BLE001
+        log.warning("telegram %s error: %s", method, exc)
+        return {"ok": False}
+
+
+def send_message(chat_id, text, reply_markup=None, reply_to=None):
+    text = (text or "").strip() or "…"
+    chunks = [text[i:i + TG_MAX] for i in range(0, len(text), TG_MAX)]
+    for idx, chunk in enumerate(chunks):
+        params = {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True}
+        if reply_markup and idx == len(chunks) - 1:
+            params["reply_markup"] = reply_markup
+        if reply_to and idx == 0:
+            params["reply_to_message_id"] = reply_to
+            params["allow_sending_without_reply"] = True
+        tg("sendMessage", **params)
+
+
+def typing(chat_id):
+    tg("sendChatAction", chat_id=chat_id, action="typing")
+
+
+def get_file_bytes(file_id):
+    info = tg("getFile", file_id=file_id)
+    path = (info.get("result") or {}).get("file_path")
+    if not path:
+        return None
+    url = "https://api.telegram.org/file/bot%s/%s" % (BOT_TOKEN, path)
+    r = requests.get(url, timeout=120)
+    if r.status_code != 200:
+        log.warning("file download failed %s", r.status_code)
+        return None
+    return r.content
+
+
+# ------------------------------------------------------------------ Gemini API
+def gemini_generate(contents):
+    payload = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": contents,
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048},
+    }
+    r = requests.post(
+        "%s/models/%s:generateContent" % (GEMINI, MODEL),
+        headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+        json=payload,
+        timeout=180,
+    )
+    if r.status_code != 200:
+        log.warning("gemini %s: %s", r.status_code, r.text[:500])
+        if r.status_code == 429:
+            return None, "الخدمة مزحومة شوية دلوقتي 😅 جرّب تاني بعد لحظات."
+        if r.status_code in (400, 403, 404):
+            return None, "حصلت مشكلة في إعدادات المساعد دلوقتي. جرّب تاني بعد شوية."
+        return None, "حصل خطأ غير متوقع. جرّب تاني."
+    data = r.json()
+    try:
+        parts = data["candidates"][0]["content"]["parts"]
+        text = "".join(p.get("text", "") for p in parts).strip()
+    except (KeyError, IndexError, TypeError):
+        log.warning("gemini empty response: %s", str(data)[:400])
+        block = (data.get("promptFeedback") or {}).get("blockReason")
+        if block:
+            return None, "معلش، مش قادر أرد على الطلب ده. جرّب تصيغه بشكل تاني."
+        return None, "معلش، مردّيتش. جرّب تاني."
+    return text or "…", None
+
+
+def build_parts(text, media):
+    """media: list of (mime_type, bytes)."""
+    parts = []
+    if text:
+        parts.append({"text": text})
+    for mime, blob in media:
+        parts.append({
+            "inline_data": {
+                "mime_type": mime,
+                "data": base64.b64encode(blob).decode("ascii"),
+            }
+        })
+    return parts
+
+
+def answer(chat_id, text, media, style, reply_to=None):
+    st = state_for(chat_id)
+    contents = list(st["history"])
+    contents.append({"role": "user", "parts": build_parts(text, media)})
+    if style == "detailed":
+        contents.append({"role": "user", "parts": [{"text": STYLE_PROMPTS["detailed"]}]})
+    elif style == "concise":
+        contents.append({"role": "user", "parts": [{"text": STYLE_PROMPTS["concise"]}]})
+
+    typing(chat_id)
+    reply, err = gemini_generate(contents)
+    if err:
+        send_message(chat_id, err, reply_to=reply_to)
+        return
+
+    # keep history without the style nudge and with light media placeholders
+    hist = st["history"]
+    hist.append({"role": "user", "parts": build_parts(text or ("[مرفق]" if media else ""), [])})
+    hist.append({"role": "model", "parts": [{"text": reply}]})
+    if len(hist) > MAX_HISTORY_TURNS * 2:
+        del hist[: len(hist) - MAX_HISTORY_TURNS * 2]
+    send_message(chat_id, reply, reply_to=reply_to)
+
+
+# --------------------------------------------------------------- bot handlers
+def settings_keyboard(style):
+    def label(key):
+        return ("✅ " if style == key else "") + STYLE_LABELS[key]
+
+    return {
+        "inline_keyboard": [
+            [{"text": label("concise"), "callback_data": "style:concise"}],
+            [{"text": label("detailed"), "callback_data": "style:detailed"}],
+        ]
+    }
+
+
+def settings_text(style):
+    return (
+        "⚙️ إعدادات البوت\n\n"
+        "أسلوب الرد الحالي: %s\n\n"
+        "اختار أسلوب الرد اللي تحبه:"
+        % STYLE_LABELS.get(style, "مختصر")
+    )
+
+
+def handle_command(chat_id, text, reply_to=None):
+    st = state_for(chat_id)
+    cmd = text.split()[0].split("@")[0].lower()
+
+    if cmd == "/start":
+        send_message(chat_id, WELCOME)
+    elif cmd == "/help":
+        send_message(chat_id, HELP_TEXT)
+    elif cmd == "/about":
+        send_message(chat_id, ABOUT_TEXT)
+    elif cmd == "/clear":
+        st["history"] = []
+        send_message(chat_id, "تم مسح المحادثة ✅\nنبدأ من جديد، اسألني أي حاجة.")
+    elif cmd == "/settings":
+        send_message(chat_id, settings_text(st["style"]), reply_markup=settings_keyboard(st["style"]))
+    else:
+        send_message(chat_id, "مش فاهم الأمر ده. اكتب /help عشان تشوف الأوامر المتاحة.")
+    return True
+
+
+def handle_message(msg):
+    chat_id = (msg.get("chat") or {}).get("id")
+    if not chat_id:
+        return
+    st = state_for(chat_id)
+    reply_to = msg.get("message_id")
+
+    text = msg.get("text") or msg.get("caption") or ""
+    if text.startswith("/"):
+        handle_command(chat_id, text, reply_to=reply_to)
+        return
+
+    media = []
+    note = ""
+
+    if msg.get("voice") or msg.get("audio"):
+        audio = msg.get("voice") or msg.get("audio")
+        blob = get_file_bytes(audio["file_id"])
+        if not blob:
+            send_message(chat_id, "معلش، مش قادر أحمّل الرسالة الصوتية. جرّب تبعتاها تاني.", reply_to=reply_to)
+            return
+        media.append((audio.get("mime_type") or "audio/ogg", blob))
+        text = text or "اسمع الرسالة الصوتية دي ورد على اللي فيها."
+        note = "[رسالة صوتية]"
+    elif msg.get("photo"):
+        photo = msg["photo"][-1]
+        blob = get_file_bytes(photo["file_id"])
+        if not blob:
+            send_message(chat_id, "معلش، مش قادر أحمّل الصورة. جرّب تبعتاها تاني.", reply_to=reply_to)
+            return
+        media.append(("image/jpeg", blob))
+        text = text or "شوف الصورة دي وقولي فيها إيه ورد على اللي مكتوب فيها."
+        note = "[صورة]"
+    elif msg.get("document"):
+        doc = msg["document"]
+        mime = (doc.get("mime_type") or "").lower()
+        if mime != "application/pdf" and not (doc.get("file_name") or "").lower().endswith(".pdf"):
+            send_message(chat_id, "دلوقتي بقدر أقرا ملفات PDF بس. ابعتلي الملف بصيغة PDF.", reply_to=reply_to)
+            return
+        blob = get_file_bytes(doc["file_id"])
+        if not blob:
+            send_message(chat_id, "معلش، مش قادر أحمّل الملف. جرّب تبعته تاني.", reply_to=reply_to)
+            return
+        media.append(("application/pdf", blob))
+        text = text or "اقرا ملف الـ PDF ده ولخّصهولي، ورد على أي سؤال فيه."
+        note = "[ملف PDF: %s]" % (doc.get("file_name") or "document.pdf")
+
+    if not text and not media:
+        send_message(chat_id, "ابعتلي رسالة نصية أو صوت أو صورة أو ملف PDF وأنا أرد عليك.", reply_to=reply_to)
+        return
+
+    # text-only turn keeps the real text in history; media turns keep a placeholder
+    answer(chat_id, text, media, st["style"], reply_to=reply_to)
+
+
+def handle_callback(cb):
+    data = cb.get("data") or ""
+    msg = cb.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    message_id = msg.get("message_id")
+    tg("answerCallbackQuery", callback_query_id=cb.get("id"))
+    if not data.startswith("style:") or not chat_id:
+        return
+    style = data.split(":", 1)[1]
+    if style not in STYLE_LABELS:
+        return
+    st = state_for(chat_id)
+    st["style"] = style
+    tg(
+        "editMessageText",
+        chat_id=chat_id,
+        message_id=message_id,
+        text=settings_text(style) + "\n\nتم الحفظ ✅",
+        reply_markup=settings_keyboard(style),
+    )
+
+
+def register_commands():
+    if not BOT_TOKEN:
+        return
+    tg("setMyCommands", commands=[{"command": c, "description": d} for c, d in COMMANDS])
+
+
+def poll_forever():
+    offset = 0
+    log.info("polling started (model=%s)", MODEL)
+    while True:
+        try:
+            r = requests.get(
+                "%s/getUpdates" % TG,
+                params={"offset": offset, "timeout": 50, "allowed_updates": json.dumps(["message", "callback_query"])},
+                timeout=70,
+            )
+            data = r.json()
+            if not data.get("ok"):
+                log.warning("getUpdates: %s", str(data)[:200])
+                time.sleep(3)
+                continue
+            for upd in data.get("result", []):
+                offset = upd["update_id"] + 1
+                try:
+                    if "message" in upd:
+                        handle_message(upd["message"])
+                    elif "callback_query" in upd:
+                        handle_callback(upd["callback_query"])
+                except Exception as exc:  # noqa: BLE001
+                    log.exception("update failed: %s", exc)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("poll error: %s", exc)
+            time.sleep(3)
+
+
+# ------------------------------------------------------------- health endpoint
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        body = b"NEXORA AI is running"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):  # silence access logs
+        return
+
+
+def main():
+    if not BOT_TOKEN:
+        log.error("BOT_TOKEN is missing")
+        raise SystemExit(1)
+    if not GEMINI_API_KEY:
+        log.error("GEMINI_API_KEY is missing")
+        raise SystemExit(1)
+    register_commands()
+    threading.Thread(target=poll_forever, daemon=True).start()
+    log.info("health endpoint on :%s", PORT)
+    ThreadingHTTPServer(("0.0.0.0", PORT), Health).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
