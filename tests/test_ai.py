@@ -134,3 +134,37 @@ def test_find_links_dedupes_and_limits():
 def test_long_reply_is_trimmed(monkeypatch):
     reply, _, _, _ = run(monkeypatch, [answer("كلمة " * 500)], {"max_reply_chars": 120})
     assert len(reply) <= 120
+
+
+def test_rejected_thinking_setting_falls_back_to_a_plain_answer(monkeypatch):
+    responses = [
+        FakeResponse(400, {"error": {"message": "Request contains an invalid argument."}}),
+        answer("رد عادي"),
+    ]
+    reply, error, meta, post = run(monkeypatch, responses)
+    assert reply == "رد عادي" and error is None
+    assert meta["fallback"] is True
+    assert "thinkingConfig" in post.payloads[0]["generationConfig"]
+    assert "thinkingConfig" not in post.payloads[1]["generationConfig"]
+    assert len(post.payloads) == 2
+
+
+def test_two_messages_in_a_row_still_produce_one_user_turn(monkeypatch):
+    post = FakePost([answer("تمام")])
+    monkeypatch.setattr(ai.requests, "post", post)
+    history = [("user", "السلام عليكم"), ("user", "عامل ايه")]
+    reply, error, _ = ai.generate(cfg(), event("بعتلك سؤال"), history, api_key="key")
+    assert reply == "تمام" and error is None
+    contents = post.payloads[0]["contents"]
+    roles = [item["role"] for item in contents]
+    assert roles == ["user"], roles
+    assert "عامل ايه" in contents[0]["parts"][0]["text"]
+
+
+def test_a_leading_reply_is_dropped(monkeypatch):
+    post = FakePost([answer("تمام")])
+    monkeypatch.setattr(ai.requests, "post", post)
+    history = [("model", "رد قديم"), ("user", "سؤال جديد")]
+    ai.generate(cfg(), event("سؤال جديد"), history, api_key="key")
+    contents = post.payloads[0]["contents"]
+    assert [item["role"] for item in contents] == ["user"]
